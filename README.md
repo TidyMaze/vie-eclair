@@ -148,3 +148,7 @@ On the infinite plane, a parallel HashLife shares one lock-free table between al
 
 Random grids against a naive version, tile skipping against full recomputation, islands retired and then hit,
 HashLife against the dense engine, forced garbage collection, and patterns with known populations.
+
+## 📄 License
+
+[MIT](LICENSE)
