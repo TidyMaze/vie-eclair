@@ -1,11 +1,11 @@
-//! HashLife parallèle sur plan infini.
+//! Parallel HashLife on the infinite plane.
 //!
-//! - feuilles 16x16 internées ; cas de base 64x64 -> 32x32 (jusqu'à 16 générations) en AVX2 ;
-//! - table à adressage ouvert sans verrou : [empreinte 32 bits | indice 32 bits] ;
-//! - parallélisme par mémo partagé : tous les threads descendent depuis la racine et reportent
-//!   les noeuds qu'un autre est en train de calculer ;
-//! - mémoire pleine : la descente s'interrompt en notant ses noeuds vivants, la table grandit ou
-//!   le ramasse-miettes passe, puis la descente reprend grâce aux résultats déjà mémorisés.
+//! - interned 16x16 leaves; 64x64 -> 32x32 base case (up to 16 generations) in AVX2;
+//! - lock-free open-addressing table: [32-bit fingerprint | 32-bit index];
+//! - parallelism through a shared memo: all threads descend from the root and postpone
+//!   the nodes another one is already computing;
+//! - memory full: the descent stops and records its live nodes, the table grows or
+//!   the garbage collector runs, then the descent resumes thanks to the results already memoised.
 use crate::simd::{add3, life};
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::arch::x86_64::*;
@@ -27,8 +27,8 @@ struct Leaf([u16; 16]);
 
 #[repr(C, align(32))]
 struct Node {
-    kid: [u32; 4], // no, ne, so, se
-    next: AtomicU64, // [pas (log2) << 32 | indice du résultat]
+    kid: [u32; 4], // nw, ne, sw, se
+    next: AtomicU64, // [step (log2) << 32 | index of the result]
     level: u8,
 }
 
@@ -40,7 +40,7 @@ unsafe impl<T> Sync for Arena<T> {}
 unsafe impl<T> Send for Arena<T> {}
 impl<T> Arena<T> {
     fn new(max: usize) -> Self {
-        // SAFETY: tous les types utilisés sont valides à zéro ; pages engagées à la demande.
+        // SAFETY: all the types used are valid when zeroed; pages are committed on demand.
         unsafe {
             let l = Layout::array::<T>(max).unwrap();
             let ptr = alloc_zeroed(l) as *mut T;
@@ -62,14 +62,14 @@ impl<T> Drop for Arena<T> {
     }
 }
 
-/// Ensemble interné : stockage + table de hachage.
+/// Interned set: storage + hash table.
 struct Pool<T> {
     data: Arena<T>,
     table: Arena<AtomicU64>,
     mask: usize,
     cap: usize,
     cursor: AtomicUsize,
-    used: Vec<u64>, // occupation au dernier ramasse-miettes
+    used: Vec<u64>, // occupancy at the last garbage collection
 }
 
 #[inline(always)]
@@ -81,7 +81,7 @@ fn mum(a: u64, b: u64) -> u64 {
 trait Item: Copy {
     fn hash(&self) -> u64;
     /// # Safety
-    /// `p` doit désigner un élément publié.
+    /// `p` must refer to a published element.
     unsafe fn same(&self, p: *const Self::Slot) -> bool;
     unsafe fn put(&self, p: *mut Self::Slot);
     unsafe fn load(p: *const Self::Slot) -> Self;
@@ -175,7 +175,7 @@ impl<T> Pool<T> {
             }
         }
     }
-    /// Reconstruit la table avec `cap` éléments au plus, en ne gardant que ceux que `keep` accepte.
+    /// Rebuilds the table with at most `cap` elements, keeping only those `keep` accepts.
     fn rebuild<K: Item<Slot = T>>(&mut self, cap: usize, keep: impl Fn(u32) -> bool) {
         let old = std::mem::replace(&mut self.table, Arena::new(cap * 2));
         let n = self.mask + 1;
@@ -196,7 +196,7 @@ impl<T> Pool<T> {
     }
 }
 
-/// Réserve d'indices libres propre à un thread.
+/// Pool of free indices private to a thread.
 #[derive(Default)]
 struct Free {
     at: usize,
@@ -231,7 +231,7 @@ impl Free {
 struct Worker {
     nodes: Free,
     leaves: Free,
-    /// (niveau, indice) encore utiles lors d'une interruption.
+    /// (level, index) still needed when interrupted.
     live: Vec<(u8, u32)>,
     turn: usize,
 }
@@ -239,8 +239,8 @@ struct Worker {
 struct Mem {
     nodes: Pool<Node>,
     leaves: Pool<Leaf>,
-    stop: AtomicU32, // 1 = mémoire pleine, 2 = résultat trouvé
-    k: u8,           // un pas = 2^k générations
+    stop: AtomicU32, // 1 = memory full, 2 = result found
+    k: u8,           // one step = 2^k generations
     shared: bool,
 }
 
@@ -262,7 +262,7 @@ impl Mem {
     fn make_leaf(&self, w: &mut Worker, l: Leaf) -> Option<Id> {
         self.leaves.intern(l, l.hash(), &mut w.leaves)
     }
-    /// Quatre noeuds consécutifs d'une grille de côté `s`, aux positions données.
+    /// Four consecutive nodes of a grid of side `s`, at the given positions.
     #[inline(always)]
     fn make_many<const M: usize>(&self, w: &mut Worker, level: u8, g: &[u32], s: usize, at: [usize; M]) -> Option<[u32; M]> {
         let keys = at.map(|p| Key([g[p], g[p + 1], g[p + s], g[p + s + 1]], level));
@@ -277,7 +277,7 @@ impl Mem {
         }
         Some(out)
     }
-    /// Petits-enfants rangés en grille 4x4.
+    /// Grandchildren laid out as a 4x4 grid.
     #[inline(always)]
     fn grid4(&self, kid: &[u32; 4]) -> [u32; 16] {
         let mut g = [0; 16];
@@ -292,7 +292,7 @@ impl Mem {
         g
     }
 
-    /// Centre (moitié de côté) avancé de 2^min(n-2, k) générations.
+    /// Centre (half the side) advanced by 2^min(n-2, k) generations.
     fn advance(&self, w: &mut Worker, id: u32) -> Option<Id> {
         let n = self.node(id);
         let step = (n.level - 2).min(self.k);
@@ -322,7 +322,7 @@ impl Mem {
         Some(res)
     }
 
-    /// Avance plusieurs noeuds, ceux déjà en cours ailleurs passant en dernier.
+    /// Advances several nodes, leaving those already in progress elsewhere for last.
     #[inline(always)]
     fn advance_all<const M: usize>(&self, w: &mut Worker, level: u8, ids: [u32; M]) -> Option<[u32; M]> {
         let mut out = [0; M];
@@ -362,7 +362,7 @@ impl Mem {
         let g = self.grid4(&n.kid);
         const NINE: [usize; 9] = [0, 1, 2, 4, 5, 6, 8, 9, 10];
         const FOUR: [usize; 4] = [0, 1, 3, 4];
-        // Pas plein : deux étages d'avance. Pas réduit : recentrage puis un seul étage.
+        // Full step: two stages of advance. Reduced step: recentring, then a single stage.
         let mid = if step == l - 2 {
             let nine = self.make_many(w, l - 1, &g, 4, NINE)?;
             self.advance_all(w, l - 1, nine)?
@@ -412,7 +412,7 @@ impl Mem {
     }
 }
 
-/// 64x64 -> 32x32 central après `gens` <= 16 générations.
+/// 64x64 -> central 32x32 after `gens` <= 16 generations.
 #[target_feature(enable = "avx2")]
 unsafe fn base64(leaves: &[*const Leaf; 16], gens: usize) -> [Leaf; 4] {
     let mut v = [_mm256_setzero_si256(); 16];
@@ -448,7 +448,7 @@ unsafe fn base64(leaves: &[*const Leaf; 16], gens: usize) -> [Leaf; 4] {
     }
     let zero = _mm256_setzero_si256();
     for g in 0..gens {
-        // Lignes exactes après cette génération, utiles au centre 16..48.
+        // Rows exact after this generation and needed for the centre 16..48.
         let need = 16 - (gens - 1 - g);
         let (lo, hi) = (need / 4, (63 - need) / 4);
         let mut p = if lo > 0 { sums(v[lo - 1]) } else { (zero, zero) };
@@ -474,7 +474,7 @@ unsafe fn base64(leaves: &[*const Leaf; 16], gens: usize) -> [Leaf; 4] {
 pub struct Universe {
     mem: Mem,
     workers: Vec<Worker>,
-    empty: Vec<u32>, // indice du carré vide de chaque niveau
+    empty: Vec<u32>, // index of the empty square of each level
     root: u32,
     level: u8,
     helpers: bool,
@@ -485,9 +485,9 @@ pub struct Universe {
 pub type Tiles = HashMap<(i64, i64), [u16; 16]>;
 
 impl Universe {
-    /// `gib` : mémoire maximale approximative.
+    /// `gib`: approximate maximum memory.
     pub fn new(tiles: &Tiles, gib: f64, threads: usize) -> Universe {
-        // Par élément : 32 octets + 2 cases de table de 8 octets, dans deux réserves égales.
+        // Per element: 32 bytes + 2 table slots of 8 bytes, in two equal pools.
         let max = (gib * (1u64 << 30) as f64 / 96.0) as usize;
         let max = max.next_power_of_two() >> usize::from(!max.is_power_of_two());
         let mem = Mem { nodes: Pool::new(max), leaves: Pool::new(max), stop: AtomicU32::new(0), k: 0, shared: false };
@@ -508,7 +508,7 @@ impl Universe {
             let n = u.make(l, [c; 4]);
             u.empty.push(n);
         }
-        // Construction de bas en haut ; origine au centre de la racine.
+        // Bottom-up construction; origin at the centre of the root.
         let mut layer: HashMap<(i64, i64), u32> = HashMap::new();
         let ext = tiles.keys().map(|&(x, y)| x.max(-x - 1).max(y).max(-y - 1)).max().unwrap_or(0) as u64;
         let top = (LEAF + 1 + (64 - ext.leading_zeros()) as u8).max(BASE + 1);
@@ -516,7 +516,7 @@ impl Universe {
             let id = u.make_leaf(Leaf(*t));
             layer.insert(p, id);
         }
-        // À chaque niveau, coordonnées en unités de carré ; les deux moitiés (<0, >=0) restent séparées.
+        // At each level, coordinates in units of squares; the two halves (<0, >=0) stay separate.
         for l in LEAF + 1..top {
             let mut up: HashMap<(i64, i64), [u32; 4]> = HashMap::new();
             let e = u.empty[l as usize - 1];
@@ -543,7 +543,7 @@ impl Universe {
             if let Some(i) = self.mem.make(&mut self.workers[0], level, kid) {
                 return i.get();
             }
-            assert!(self.grow(), "mémoire insuffisante : augmenter --mem");
+            assert!(self.grow(), "not enough memory: increase --mem");
         }
     }
     fn make_leaf(&mut self, l: Leaf) -> u32 {
@@ -551,11 +551,11 @@ impl Universe {
             if let Some(i) = self.mem.make_leaf(&mut self.workers[0], l) {
                 return i.get();
             }
-            assert!(self.grow(), "mémoire insuffisante : augmenter --mem");
+            assert!(self.grow(), "not enough memory: increase --mem");
         }
     }
 
-    /// Agrandit les réserves pleines. Faux si l'une d'elles est déjà au maximum.
+    /// Grows the full pools. False if one of them is already at its maximum.
     fn grow(&mut self) -> bool {
         let m = &mut self.mem;
         let (n, l) = (m.nodes.cursor.load(Relaxed) + CHUNK > m.nodes.cap, m.leaves.cursor.load(Relaxed) + CHUNK > m.leaves.cap);
@@ -573,7 +573,7 @@ impl Universe {
         true
     }
 
-    /// Ramasse-miettes : garde l'arbre des racines, puis les résultats mémorisés tant que la place suffit.
+    /// Garbage collector: keeps the tree of the roots, then the memoised results while there is room.
     fn collect(&mut self, roots: &[(u8, u32)]) {
         self.collections += 1;
         let m = &mut self.mem;
@@ -610,7 +610,7 @@ impl Universe {
         for &i in &order {
             let n = m.node(i);
             let r = n.next.load(Relaxed) as u32;
-            // Le résultat d'un noeud est de niveau >= 5, donc toujours dans la réserve des noeuds.
+            // The result of a node has level >= 5, so it is always in the node pool.
             if r <= BUSY || nm[r as usize / 64] >> (r % 64) & 1 == 0 {
                 n.next.store(0, Relaxed);
             }
@@ -636,7 +636,7 @@ impl Universe {
         let k = self.mem.node(self.root).kid;
         let e = self.empty[self.level as usize - 1];
         let l = self.level;
-        assert!(l < MAX_LEVEL, "univers trop grand");
+        assert!(l < MAX_LEVEL, "universe too large");
         let q = [
             self.make(l, [e, e, e, k[0]]),
             self.make(l, [e, e, k[1], e]),
@@ -647,21 +647,21 @@ impl Universe {
         self.root = self.make(l + 1, q);
     }
 
-    /// Vrai si tout est dans le carré central de moitié de côté ; renvoie ses 4 morceaux.
+    /// True if everything is in the central square of half the side; returns its 4 pieces.
     fn centre(&self) -> Option<[u32; 4]> {
         let g = self.mem.grid4(&self.mem.node(self.root).kid);
         let ok = (0..16).all(|i| [5, 6, 9, 10].contains(&i) || self.is_empty(self.level - 2, g[i]));
         ok.then_some([g[5], g[6], g[9], g[10]])
     }
 
-    /// Avance de 2^k générations.
+    /// Advances by 2^k generations.
     fn step_pow2(&mut self, k: u8) {
         while self.level > BASE + 1 {
             let Some(c) = self.centre() else { break };
             self.level -= 1;
             self.root = self.make(self.level, c);
         }
-        // Motif dans le quart central et croissance <= S/8 : rien ne sort du résultat.
+        // Pattern in the central quarter and growth <= S/8: nothing leaves the result.
         self.pad();
         self.pad();
         while self.level < k + 3 {
@@ -720,10 +720,10 @@ impl Universe {
                 collected = true;
                 continue;
             }
-            // Même après nettoyage, pas trop ambitieux : le couper en deux.
+            // Too ambitious a step even after collection: cut it in half.
             let roots = self.roots();
             self.collect(&roots);
-            assert!(k > 0, "mémoire insuffisante : augmenter --mem");
+            assert!(k > 0, "not enough memory: increase --mem");
             self.step_pow2(k - 1);
             self.step_pow2(k - 1);
             return;
@@ -753,7 +753,7 @@ impl Universe {
         go(&self.mem, self.level, self.root, &mut HashMap::new())
     }
 
-    /// Feuilles non vides touchant le rectangle [x0,x1) x [y0,y1), avec leur coin.
+    /// Non-empty leaves touching the rectangle [x0,x1) x [y0,y1), with their corner.
     pub fn visit(&self, r: [i128; 4], f: &mut impl FnMut(i128, i128, &[u16; 16])) {
         let half = 1i128 << (self.level - 1);
         self.walk(self.level, self.root, -half, -half, &r, f)
@@ -771,7 +771,7 @@ impl Universe {
         }
     }
 
-    /// Boîte englobante [x0,y0,x1,y1) ; None si vide. Coût : ne suit que les bords.
+    /// Bounding box [x0,y0,x1,y1); None if empty. Cost: only follows the edges.
     pub fn bounds(&self) -> Option<[i128; 4]> {
         type Memo = HashMap<u32, [i128; 4]>;
         fn go(u: &Universe, l: u8, i: u32, memo: &mut Memo) -> Option<[i128; 4]> {
@@ -807,7 +807,7 @@ impl Universe {
     pub fn stats(&self) -> String {
         let m = &self.mem;
         format!(
-            "{} noeuds / {} feuilles réservés, {} nettoyage(s)",
+            "{} nodes / {} leaves reserved, {} collection(s)",
             m.nodes.cursor.load(Relaxed),
             m.leaves.cursor.load(Relaxed),
             self.collections

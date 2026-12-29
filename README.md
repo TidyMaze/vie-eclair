@@ -39,7 +39,7 @@ cargo build --release
 .\target\release\vie-eclair.exe dense --width 1e9 --height 16 --gens 1e6
 
 # Send a glider 4 billion generations into the future, then look at it
-.\target\release\vie-eclair.exe run motifs\planeur.rle --gens 4e9 --view 999999995,999999995
+.\target\release\vie-eclair.exe run patterns\glider.rle --gens 4e9 --view 999999995,999999995
 ```
 
 > The 1e9 × 16 run needs about 4 GB of RAM and as much video memory. Start smaller if you have less.
@@ -54,7 +54,6 @@ cargo build --release
 | 💻 CPU only | `dense --engine cpu` | no GPU around |
 
 Options: `--threads N`, `--low` (low priority), `--out F.rle`, `--in F.rle` (dense), `--mem GiB` (run).
-The command-line messages and code comments are in French.
 
 ## 📊 Benchmarks
 
@@ -95,7 +94,7 @@ Random start at 37.5 % density, automatic engine, whole process, best of two.
 | 1,000,000,000 × 32 | **10.5 s** |
 | 65,536 × 65,536 | **5.97 s** |
 
-The same numbers as charts: [`resultats/index.html`](resultats/index.html) (in French).
+The same numbers as charts: [`results/index.html`](results/index.html).
 
 ### Raw throughput
 

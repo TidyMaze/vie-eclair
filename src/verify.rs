@@ -1,4 +1,4 @@
-//! Vérification croisée de tous les moteurs contre une version naïve.
+//! Cross-checks every engine against a naive version.
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::{dense::Grid, gpu::Gpu, hashlife::Universe, parse_rle, to_tiles, Rng};
@@ -30,7 +30,7 @@ fn naive(g: &Grid, gens: u64) -> Grid {
 fn same(name: &str, a: &Grid, b: &Grid) {
     if a.cells != b.cells {
         let i = a.cells.iter().zip(&b.cells).position(|(a, b)| a != b).unwrap();
-        crate::die(&format!("ÉCHEC {name} : {}x{}, mot {} ligne {}", a.w, a.h, i % a.wpr, i / a.wpr));
+        crate::die(&format!("FAILED {name}: {}x{}, word {} row {}", a.w, a.h, i % a.wpr, i / a.wpr));
     }
 }
 
@@ -63,7 +63,7 @@ pub fn all(threads: usize, gpu: bool) {
             }
         }
     }
-    // Longues durées : les sauts de tuiles stabilisées ne doivent rien changer.
+    // Long runs: skipping settled tiles must not change anything.
     for (w, h) in [(64, 16), (4096, 16), (8192, 32), (640, 390), (4160, 400), (256, 900)] {
         for gens in [900usize, 3_001, 20_011] {
             if w * h * gens > 5_500_000_000 {
@@ -72,7 +72,7 @@ pub fn all(threads: usize, gpu: bool) {
             let mut g = Grid::new(w, h);
             g.randomize((w * h) as u64, 1);
             let start = g.cells.clone();
-            // Référence sans saut : appels d'une seule passe.
+            // Reference without skipping: single-pass calls.
             let mut left = gens as u64;
             while left > 0 {
                 let t = left.min(23);
@@ -82,24 +82,24 @@ pub fn all(threads: usize, gpu: bool) {
             let mut c = Grid::new(w, h);
             c.cells.clone_from(&start);
             c.step(gens as u64, threads);
-            same("CPU longue durée", &c, &g);
+            same("CPU long run", &c, &g);
             n += 1;
             if gpu {
                 c.cells.clone_from(&start);
                 let mut e = Gpu::new(&mut c).unwrap_or_else(|e| crate::die(&e));
                 e.step(gens as u64).unwrap_or_else(|e| crate::die(&e));
                 e.read(&mut c).unwrap_or_else(|e| crate::die(&e));
-                same("GPU longue durée", &c, &g);
+                same("GPU long run", &c, &g);
                 c.cells.clone_from(&start);
                 c.step_auto(gens as u64, threads, Gpu::open(w, h).unwrap_or_else(|e| crate::die(&e))).unwrap_or_else(|e| crate::die(&e));
-                same("auto longue durée", &c, &g);
+                same("auto long run", &c, &g);
                 n += 1;
             }
         }
     }
-    println!("dense : {n} comparaisons identiques à la référence");
+    println!("dense: {n} comparisons identical to the reference");
 
-    // Îlots périodiques : vaisseaux tournant sans fin verticalement, percutés plus tard par d'autres.
+    // Periodic islands: ships looping vertically forever, later hit by others.
     use crate::dense::{RETIRED, WOKEN};
     let (r0, w0) = (RETIRED.load(Relaxed), WOKEN.load(Relaxed));
     let mut hit = 0;
@@ -124,19 +124,19 @@ pub fn all(threads: usize, gpu: bool) {
             let mut c = Grid::new(128_000, h as usize);
             c.cells.clone_from(&start);
             c.step(gens, threads);
-            same("îlots CPU", &c, &g);
+            same("islands CPU", &c, &g);
             if gpu {
                 c.cells.clone_from(&start);
                 c.step_auto(gens, threads, Gpu::open(128_000, h as usize).unwrap_or_else(|e| crate::die(&e))).unwrap_or_else(|e| crate::die(&e));
-                same("îlots auto", &c, &g);
+                same("islands auto", &c, &g);
             }
         }
     }
     let (r1, w1) = (RETIRED.load(Relaxed) - r0, WOKEN.load(Relaxed) - w0);
-    assert!(r1 > 0 && w1 > 0 && hit > 0, "îlots non exercés : {r1} {w1} {hit}");
-    println!("îlots périodiques : {r1} retraits, {w1} réveils, {hit} collisions, identique au calcul complet");
+    assert!(r1 > 0 && w1 > 0 && hit > 0, "islands not exercised: {r1} {w1} {hit}");
+    println!("periodic islands: {r1} retired, {w1} woken, {hit} collisions, identical to the full computation");
 
-    // HashLife sur plan infini contre un tore assez grand pour ne jamais se refermer.
+    // HashLife on the infinite plane against a torus large enough never to wrap around.
     let mut r = Rng(42);
     let mut n = 0;
     for (size, mem) in [(3i64, 0.1), (20, 0.1), (100, 0.1), (300, 0.1), (300, 0.012)] {
@@ -151,7 +151,7 @@ pub fn all(threads: usize, gpu: bool) {
             g.step(gens, threads);
             for th in [1, threads] {
                 let mut u = Universe::new(&to_tiles(&cells), mem, th);
-                // En plusieurs pas : exerce le changement de pas et la reprise.
+                // In several steps: exercises step changes and resuming.
                 u.step((gens / 3) as u128);
                 u.step((gens - gens / 3) as u128);
                 let mut c = Grid::new(side, side);
@@ -166,9 +166,9 @@ pub fn all(threads: usize, gpu: bool) {
             }
         }
     }
-    println!("HashLife : {n} comparaisons identiques");
+    println!("HashLife: {n} identical comparisons");
 
-    // Mémoire minuscule : nettoyages et reprises forcés, résultat inchangé.
+    // Tiny memory: forced collections and resumes, same result.
     let cells: Vec<_> = (0..1_000_000i64).filter(|_| r.next() % 8 < 3).map(|i| (i % 1000, i / 1000)).collect();
     let run = |mem, th| {
         let mut u = Universe::new(&to_tiles(&cells), mem, th);
@@ -176,14 +176,14 @@ pub fn all(threads: usize, gpu: bool) {
         (u.population(), u.bounds(), u.collections)
     };
     let (big, small, multi) = (run(1.0, threads), run(0.005, 1), run(0.005, threads));
-    assert!((big.0, big.1) == (small.0, small.1) && (big.0, big.1) == (multi.0, multi.1), "ÉCHEC nettoyage");
-    assert!(small.2 > 0 && multi.2 > 0, "nettoyage non exercé");
-    println!("nettoyage mémoire : {} et {} passages, résultat identique", small.2, multi.2);
+    assert!((big.0, big.1) == (small.0, small.1) && (big.0, big.1) == (multi.0, multi.1), "FAILED garbage collection");
+    assert!(small.2 > 0 && multi.2 > 0, "garbage collection not exercised");
+    println!("garbage collection: {} and {} runs, identical result", small.2, multi.2);
 
     let known = |rle: &str, gens: u128, pop: u128| {
         let mut u = Universe::new(&to_tiles(&parse_rle(rle).unwrap()), 0.2, threads);
         u.step(gens);
-        assert_eq!(u.population(), pop, "ÉCHEC motif connu, génération {gens}");
+        assert_eq!(u.population(), pop, "FAILED known pattern, generation {gens}");
     };
     known(PENTOMINO, 1103, 116);
     known(ACORN, 5206, 633);
@@ -191,6 +191,6 @@ pub fn all(threads: usize, gpu: bool) {
     let mut u = Universe::new(&to_tiles(&parse_rle(GLIDER).unwrap()), 0.1, threads);
     u.step(4_000_000_000);
     assert_eq!(u.bounds(), Some([1_000_000_000, 1_000_000_000, 1_000_000_003, 1_000_000_003]));
-    println!("motifs connus : pentomino R, gland, canon de Gosper, planeur à 1 milliard de cellules");
-    println!("TOUT EST BON");
+    println!("known patterns: R-pentomino, acorn, Gosper gun, glider 1 billion cells away");
+    println!("ALL GOOD");
 }

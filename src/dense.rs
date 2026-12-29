@@ -1,36 +1,36 @@
-//! Moteur dense CPU : tore L x H, 1 bit par cellule, AVX2, blocage temporel, multi-thread.
+//! Dense CPU engine: W x H torus, 1 bit per cell, AVX2, temporal blocking, multi-threaded.
 //!
-//! Chaque tuile (avec son halo) est copiée dans un tampon tenant en L2, avancée de T générations,
-//! puis son centre est écrit dans la grille d'arrivée. Dans le tampon, une ligne est coupée en
-//! 4 bandes, une par voie AVX2 : le décalage horizontal devient un simple décalage 64 bits.
+//! Each tile (with its halo) is copied into a buffer that fits in L2, advanced by T generations,
+//! then its centre is written to the destination grid. In the buffer, a row is cut into
+//! 4 bands, one per AVX2 lane: the horizontal shift becomes a plain 64-bit shift.
 //!
-//! Longues durées : la grille d'arrivée contient encore l'état d'il y a deux passes. Si une tuile
-//! et ses voisines ont le même état S(p) = S(p-2), alors S(p+1) = S(p-1), déjà en place : la tuile
-//! est sautée, sans copie. Toute période divisant 2T (48, ou jusqu'à 120 sur un tore bas) est donc gratuite.
+//! Long runs: the destination grid still holds the state from two passes ago. If a tile
+//! and its neighbours have the same state S(p) = S(p-2), then S(p+1) = S(p-1), already in place: the tile
+//! is skipped, without a copy. Any period dividing 2T (48, or up to 120 on a short torus) is therefore free.
 use crate::simd::{add3, life};
 use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::{Barrier, Mutex, RwLock};
 
-// Un tampon a N vecteurs, soit 4 N mots de 64 bits, par ligne, dont un mot de halo de chaque côté :
-// T <= 64. N est petit quand presque tout est stable : moins de travail par objet mobile.
+// A buffer has N vectors, i.e. 4 N 64-bit words, per row, including one halo word on each side:
+// T <= 64. N is small when almost everything is stable: less work per moving object.
 const N_BUSY: usize = 16;
 const N_CALM: usize = 4;
 const fn words(n: usize) -> usize {
     4 * n - 2
 }
-const T_WAVE: usize = 24; // générations par passe, tuiles avec halo vertical
+const T_WAVE: usize = 24; // generations per pass, tiles with a vertical halo
 
-/// Générations par passe quand une tuile couvre toute la hauteur h du tore (au plus 64, le halo).
-/// 2T doit contenir les périodes courantes et, si possible, 2h : le tour du tore par un vaisseau
-/// vertical de vitesse c/2, que rien d'autre n'arrête jamais.
+/// Generations per pass when a tile covers the full height h of the torus (at most 64, the halo).
+/// 2T must contain the common periods and, if possible, 2h: the trip around the torus of a vertical
+/// ship of speed c/2, which nothing else ever stops.
 fn cyclic_pass(h: usize) -> usize {
     [60, 48, 36].into_iter().find(|t| t % h == 0).unwrap_or(60)
 }
-const BH: usize = 384; // lignes utiles par tuile, grille agitée
-const BH_CALM: usize = 96; // idem quand presque tout est stable : moins de travail par objet mobile
-const FUSE: usize = 8; // générations enchaînées ligne à ligne, tient en L1
-const CYCLIC_MAX: usize = 384; // hauteur au-dessous de laquelle la tuile couvre tout le tore
+const BH: usize = 384; // useful rows per tile, busy grid
+const BH_CALM: usize = 96; // same when almost everything is stable: less work per moving object
+const FUSE: usize = 8; // generations chained row by row, fits in L1
+const CYCLIC_MAX: usize = 384; // height below which a tile covers the whole torus
 
 type Row<const N: usize> = [__m256i; N];
 type Sums<const N: usize> = [(__m256i, __m256i); N];
@@ -44,7 +44,7 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(w: usize, h: usize) -> Grid {
-        assert!(w > 0 && w % 64 == 0, "largeur : multiple de 64 requis");
+        assert!(w > 0 && w % 64 == 0, "width: must be a multiple of 64");
         assert!(h > 0);
         let wpr = w / 64;
         Grid { w, h, wpr, cells: vec![0; wpr * h] }
@@ -59,7 +59,7 @@ impl Grid {
         let y = y.rem_euclid(self.h as i64) as usize;
         self.cells[y * self.wpr + x / 64] >> (x % 64) & 1 == 1
     }
-    /// Remplissage aléatoire, densité 3/8 environ.
+    /// Random fill, density about 3/8.
     pub fn randomize(&mut self, seed: u64, threads: usize) {
         let n = self.cells.len().div_ceil(threads);
         std::thread::scope(|s| {
@@ -90,7 +90,7 @@ impl Grid {
         self.step_with::<N_BUSY>(gens, threads, t, None);
     }
 
-    /// Hauteur des tuiles.
+    /// Tile height.
     fn tile_height(&self, calm: bool) -> usize {
         match (self.h <= CYCLIC_MAX, calm) {
             (true, _) => self.h,
@@ -99,24 +99,24 @@ impl Grid {
         }
     }
 
-    /// GPU tant que la grille est agitée, puis CPU sur les seules zones encore actives.
-    /// `gpu` : carte déjà ouverte pour cette taille de grille.
+    /// GPU while the grid is busy, then CPU on the areas still active only.
+    /// `gpu`: device already opened for this grid size.
     pub fn step_auto(&mut self, gens: u64, threads: usize, mut gpu: crate::gpu::Gpu) -> Result<String, String> {
         gpu.write(self)?;
-        // Passe CPU = multiple de la période (2 passes) que le GPU sait déjà reconnaître.
+        // CPU pass = multiple of the period (2 passes) that the GPU already recognises.
         let pair = 2 * gpu.pass();
         let t = if pair == 60 && self.h <= CYCLIC_MAX { 60 } else if self.h <= CYCLIC_MAX { 48 } else { 24 };
         let (done, active) = gpu.settle(gens, t as u64)?;
         gpu.read(self)?;
         let Some(flags) = active else {
-            return Ok(format!("GPU {done} générations"));
+            return Ok(format!("GPU {done} generations"));
         };
-        let (gx, gy) = gpu.tile_size(); // en mots de 64 bits, en lignes
+        let (gx, gy) = gpu.tile_size(); // in 64-bit words, in rows
         drop(gpu);
         let (u, bh) = (words(N_CALM), self.tile_height(true));
         let nx = self.wpr.div_ceil(u);
         let gnx = self.wpr.div_ceil(gx);
-        // Pour chaque tuile CPU, bits de Tile::run : quels bords une tuile GPU active recouvre.
+        // For each CPU tile, Tile::run bits: which edges an active GPU tile overlaps.
         let mut dirty = vec![0u8; nx * self.h.div_ceil(bh)];
         for (i, _) in flags.iter().enumerate().filter(|f| *f.1 != 0) {
             let (x, y) = (i % gnx * gx, i / gnx * gy);
@@ -136,16 +136,16 @@ impl Grid {
         }
         let start = (0..dirty.len() as u32).map(|i| (i, dirty[i as usize])).filter(|d| d.1 != 0).collect();
         self.step_with::<N_CALM>(gens - done, threads, t, Some(start));
-        Ok(format!("GPU {done} générations, puis CPU {}", gens - done))
+        Ok(format!("GPU {done} generations, then CPU {}", gens - done))
     }
 
-    /// `active` : tuiles (et bords) ayant changé sur une période divisant t ; toutes si absent.
+    /// `active`: tiles (and edges) that changed over a period dividing t; all of them if absent.
     fn step_with<const N: usize>(&mut self, gens: u64, threads: usize, t: usize, active: Option<Vec<(u32, u8)>>) {
         if gens == 0 {
             return;
         }
-        // Avec `active`, l'état des autres zones dans t générations est l'état présent : elles ne
-        // sont copiées dans l'autre grille que si le calcul s'en approche (Plan::ready).
+        // With `active`, the state of the other areas t generations from now is the present state: they
+        // are copied to the other grid only if the computation gets close to them (Plan::ready).
         let mut other: Vec<u64> = vec![0; self.cells.len()];
         let (w, h, bh) = (self.wpr, self.h, self.tile_height(active.is_some()));
         let cyclic = h <= CYCLIC_MAX;
@@ -182,7 +182,7 @@ impl Grid {
         match active {
             None => plan.todo.extend(0..tiles as u32),
             Some(a) => {
-                // Copies de départ réparties entre threads : surtout des pages mémoire neuves.
+                // Initial copies shared between threads: mostly fresh memory pages.
                 plan.late = Some(Vec::new());
                 plan.spread(&a, &mut |_, _| 0);
                 let list = plan.late.take().unwrap();
@@ -194,7 +194,7 @@ impl Grid {
                 });
             }
         }
-        // Lu par tous, modifié par le seul meneur entre deux barrières.
+        // Read by all, modified only by the leader between two barriers.
         let plan = RwLock::new(plan);
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -204,9 +204,9 @@ impl Grid {
                     let mut run = |i: u32, p: u64, t: usize| {
                         let i = i as usize;
                         let (src, dst) = (ptrs[(p & 1) as usize].0, ptrs[(p & 1) as usize ^ 1].0);
-                        // SAFETY: chaque tuile écrit une zone disjointe de dst ; src n'est que lu.
+                        // SAFETY: each tile writes a disjoint area of dst; src is only read.
                         let c = unsafe { buf.run(src, dst, w, h, i % tiles_x * u, i / tiles_x * bh, t, cyclic) };
-                        // Avant la première passe à froid, dst ne contient rien de valable.
+                        // Before the first cold pass, dst holds nothing valid.
                         if cold && p == 0 { 31 } else { c }
                     };
                     let mut mine = Vec::new();
@@ -232,7 +232,7 @@ impl Grid {
                             let mut plan = plan.write().unwrap();
                             let mut c = std::mem::take(&mut *changed.lock().unwrap());
                             plan.advance(&c, &mut |i, p| run(i, p, t));
-                            // Presque plus rien à faire : inutile de réveiller les autres.
+                            // Almost nothing left to do: no point in waking the others.
                             while plan.p < full && plan.todo.len() <= 8 {
                                 c.clear();
                                 c.extend(plan.todo.iter().map(|&j| (j, run(j, plan.p, t))).filter(|c| c.1 != 0));
@@ -241,7 +241,7 @@ impl Grid {
                         }
                         barrier.wait();
                     }
-                    // Les îlots retirés rattrapent la date finale, chacun sur un thread.
+                    // Retired islands catch up with the final date, each on one thread.
                     barrier.wait();
                     let plan = plan.read().unwrap();
                     loop {
@@ -276,18 +276,18 @@ struct Geo {
     w: usize,
     h: usize,
     bh: usize,
-    u: usize, // mots utiles par tuile
+    u: usize, // useful words per tile
     tiles_x: usize,
     cyclic: bool,
 }
 
 impl Geo {
-    /// La tuile et toutes celles que touche son halo (relation symétrique).
+    /// The tile and all those its halo touches (symmetric relation).
     #[inline]
     fn around(&self, i: u32, mut f: impl FnMut(u32)) {
         let (n, h, bh) = (self.tiles_x, self.h, self.bh);
         let (tx, ty) = (i as usize % n, i as usize / n);
-        // Lignes extrêmes du halo : la dernière rangée de tuiles peut être plus basse que T.
+        // Outermost halo rows: the last row of tiles can be shorter than T.
         let (y, e) = (ty * bh, (ty * bh + bh).min(h));
         let far = h * T_WAVE;
         let ys = [y, y + far - 1, y + far - T_WAVE, e, e + T_WAVE - 1];
@@ -297,7 +297,7 @@ impl Geo {
             }
         }
     }
-    /// La tuile et les voisines dont le bord commun a changé (bits de Tile::run).
+    /// The tile and the neighbours whose shared edge changed (Tile::run bits).
     #[inline]
     fn reach(&self, i: u32, bits: u8, mut f: impl FnMut(u32)) {
         let (n, h, bh) = (self.tiles_x, self.h, self.bh);
@@ -324,14 +324,14 @@ impl Geo {
             row(e + T_WAVE - 1);
         }
     }
-    /// Lignes de mots de la tuile : (début, longueur).
+    /// Word rows of the tile: (start, length).
     fn rows(&self, i: u32) -> impl Iterator<Item = (usize, usize)> + '_ {
         let (x, y) = (i as usize % self.tiles_x * self.u, i as usize / self.tiles_x * self.bh);
         (y..(y + self.bh).min(self.h)).map(move |y| (y * self.w + x, self.u.min(self.w - x)))
     }
 }
 
-/// Îlot périodique retiré du calcul : à la passe `at`, il avait l'état de la passe `at - len`.
+/// Periodic island retired from the computation: at pass `at`, it had the state of pass `at - len`.
 struct Comp {
     tiles: Vec<u32>,
     at: u64,
@@ -339,7 +339,7 @@ struct Comp {
 }
 
 impl Comp {
-    /// Amène l'îlot à la passe p. `len` est pair, donc chaque état retombe dans la bonne grille.
+    /// Brings the island to pass p. `len` is even, so each state lands in the right grid.
     fn replay(&self, p: u64, run: &mut dyn FnMut(u32, u64) -> u8) {
         for q in 0..(p - self.at) % self.len {
             for &t in &self.tiles {
@@ -349,40 +349,40 @@ impl Comp {
     }
 }
 
-/// Passe en cours, tuiles à y recalculer, recherche des îlots périodiques.
+/// Current pass, tiles to recompute in it, search for periodic islands.
 ///
-/// Une époque part d'une passe paire `start` et dure `len` passes (pair). Chaque tuile recalculée
-/// y est photographiée dans son état de `start` avant sa première modification. À la fin, un groupe
-/// connexe de tuiles touchées revenu à sa photo, entouré de tuiles intactes, est périodique : il est
-/// retiré. Dès qu'une tuile voisine doit être recalculée, il est ramené à la date courante et réveillé.
+/// An epoch starts at an even pass `start` and lasts `len` passes (even). Each recomputed tile
+/// is snapshotted in its `start` state before its first modification. At the end, a connected
+/// group of touched tiles that is back to its snapshot, surrounded by untouched tiles, is periodic: it is
+/// retired. As soon as a neighbouring tile must be recomputed, it is brought to the current date and woken.
 struct Plan {
     p: u64,
     full: u64,
     todo: Vec<u32>,
     mark: Vec<u64>,
     geo: Geo,
-    state: *mut u64, // grille des passes paires
-    other: *mut u64, // grille des passes impaires
-    ready: Vec<bool>, // tuile valable dans `other`
-    late: Option<Vec<u32>>, // copies différées
-    owner: Vec<u32>,   // îlot retiré possédant la tuile, + 1
+    state: *mut u64, // grid of the even passes
+    other: *mut u64, // grid of the odd passes
+    ready: Vec<bool>, // tile valid in `other`
+    late: Option<Vec<u32>>, // deferred copies
+    owner: Vec<u32>,   // retired island owning the tile, + 1
     comps: Vec<Comp>,
-    touched: Vec<(u32, bool)>, // tuile, photo inutilisable
-    slot: Vec<u32>,            // rang dans touched, + 1
+    touched: Vec<(u32, bool)>, // tile, snapshot unusable
+    slot: Vec<u32>,            // index in touched, + 1
     snap: Vec<u64>,
     start: u64,
-    len: u64, // 0 : pas d'époque en cours
+    len: u64, // 0: no epoch in progress
     round: usize,
     retry: u64,
 }
 unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 
-/// Îlots retirés et réveillés depuis le lancement, pour la vérification.
+/// Islands retired and woken since startup, for the tests.
 pub static RETIRED: AtomicUsize = AtomicUsize::new(0);
 pub static WOKEN: AtomicUsize = AtomicUsize::new(0);
 
-const SNAP_MAX: usize = 1 << 26; // 512 Mio de photos
+const SNAP_MAX: usize = 1 << 26; // 512 MiB of snapshots
 
 impl Plan {
     fn advance(&mut self, changed: &[(u32, u8)], run: &mut dyn FnMut(u32, u64) -> u8) {
@@ -399,12 +399,12 @@ impl Plan {
         }
         self.spread(changed, run);
         if self.todo.is_empty() {
-            // Aucun écart sur deux passes hors îlots : saut d'un nombre pair de passes.
+            // No difference over two passes outside the islands: skip an even number of passes.
             self.p += (self.full - self.p) & !1;
         }
     }
 
-    /// Prépare la passe p : tuiles changées et leurs voisines.
+    /// Prepares pass p: changed tiles and their neighbours.
     fn spread(&mut self, changed: &[(u32, u8)], run: &mut dyn FnMut(u32, u64) -> u8) {
         let geo = self.geo;
         for &(i, bits) in changed {
@@ -412,7 +412,7 @@ impl Plan {
                 geo.reach(i, bits, |j| self.add(j, run));
             }
         }
-        self.todo.sort_unstable(); // accès mémoire dans l'ordre
+        self.todo.sort_unstable(); // memory accesses in order
     }
 
     fn add(&mut self, j: u32, run: &mut dyn FnMut(u32, u64) -> u8) {
@@ -435,7 +435,7 @@ impl Plan {
         });
     }
 
-    /// Copie dans la seconde grille la tuile et son halo, s'ils n'y sont pas encore.
+    /// Copies the tile and its halo to the second grid, if they are not there yet.
     fn prepare(&mut self, j: u32) {
         let geo = self.geo;
         geo.around(j, |k| {
@@ -450,7 +450,7 @@ impl Plan {
 
     fn copy(&self, k: u32) {
         for (at, n) in self.geo.rows(k) {
-            // SAFETY: tuile jamais calculée, copiée une seule fois, pendant la préparation.
+            // SAFETY: tile never computed, copied only once, during preparation.
             unsafe { std::ptr::copy_nonoverlapping(self.state.add(at), self.other.add(at), n) }
         }
     }
@@ -468,7 +468,7 @@ impl Plan {
         }
         c.replay(self.p, run);
         for &t in &c.tiles {
-            self.touch(t, true); // l'état de `start` n'est plus connu
+            self.touch(t, true); // the `start` state is no longer known
             self.add(t, run);
         }
     }
@@ -485,7 +485,7 @@ impl Plan {
         self.touched.push((j, spoiled));
         self.slot[j as usize] = self.touched.len() as u32;
         for (at, n) in self.geo.rows(j) {
-            // SAFETY: aucun thread n'écrit pendant que le meneur prépare la passe.
+            // SAFETY: no thread writes while the leader prepares the pass.
             self.snap.extend_from_slice(unsafe { std::slice::from_raw_parts(self.state.add(at), n) });
         }
         if self.snap.len() > SNAP_MAX {
@@ -499,7 +499,7 @@ impl Plan {
             self.retry = self.p + 2;
             return;
         }
-        // Durées à nombreux diviseurs, puis doublées.
+        // Durations with many divisors, then doubled.
         self.len = [8, 16, 48, 240, 1680, 5040].get(self.round).copied().unwrap_or_else(|| 5040 << (self.round - 5).min(20));
         self.round += 1;
         self.start = self.p;
@@ -514,7 +514,7 @@ impl Plan {
     }
 
     fn retire(&mut self) {
-        // Une tuile est-elle revenue à sa photo ?
+        // Is a tile back to its snapshot?
         let mut same = Vec::with_capacity(self.touched.len());
         let mut at = 0;
         for &(t, spoiled) in &self.touched {
@@ -572,8 +572,8 @@ impl<const N: usize> Tile<N> {
         Tile { rows: vec![[z; N]; r], sums: vec![[[(z, z); N]; 2]; FUSE], bh }
     }
 
-    /// Rend ce qui a changé par rapport à deux passes plus tôt : 1 quelque chose, 2/4 le mot de
-    /// gauche/droite, 8/16 les T_WAVE lignes du haut/bas.
+    /// Returns what changed compared with two passes earlier: 1 something, 2/4 the left/right
+    /// word, 8/16 the top/bottom T_WAVE rows.
     #[target_feature(enable = "avx2")]
     unsafe fn run(&mut self, src: *const u64, dst: *mut u64, w: usize, h: usize, x0: usize, y0: usize, t: usize, cyclic: bool) -> u8 {
         let halo = if cyclic { 0 } else { t };
@@ -587,7 +587,7 @@ impl<const N: usize> Tile<N> {
             if fast {
                 let s = s.add(x0 - 1);
                 for i in (0..N).step_by(4) {
-                    // Transposition 4x4 : bandes contigues -> voies.
+                    // 4x4 transposition: contiguous bands -> lanes.
                     let l = |k: usize| _mm256_loadu_si256(s.add(k * N + i) as *const __m256i);
                     let m = transpose([l(0), l(1), l(2), l(3)]);
                     for k in 0..4 {
@@ -640,12 +640,12 @@ impl<const N: usize> Tile<N> {
             }
         }
         if useful < self.bh {
-            (top, bottom) = (all, all); // rangée incomplète
+            (top, bottom) = (all, all); // incomplete row of tiles
         }
         [all, first, last, top, bottom].iter().rev().fold(0, |b, &d| b << 1 | (d != 0) as u8)
     }
 
-    /// k générations enchaînées en vague ; au rang g seules les lignes [g, r-1-g] sont exactes.
+    /// k generations chained as a wave; at step g only the rows [g, r-1-g] are exact.
     #[target_feature(enable = "avx2")]
     unsafe fn wave(&mut self, r: usize, g: usize, k: usize) {
         let rows = self.rows.as_mut_ptr();
@@ -728,7 +728,7 @@ fn sums<const N: usize>(row: &Row<N>, out: &mut Sums<N>) {
     }
 }
 
-/// Avance `cur` sur place ; a = sommes de la ligne du dessus, b = de `cur`. a reçoit celles de `next`.
+/// Advances `cur` in place; a = sums of the row above, b = of `cur`. a receives those of `next`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn feed<const N: usize>(cur: &mut Row<N>, next: &Row<N>, a: &mut Sums<N>, b: &Sums<N>) {

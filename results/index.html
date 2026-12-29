@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Vie Éclair, results</title>
+<meta name="claude:search" content="Game of Life, Rust and GPU engine, comparison with Golly 5.1, times before and after optimisation">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600&family=Sofia+Sans+Condensed:wght@800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#120d0b);--ink:light-dark(#14100e,#f6efeb);--mute:light-dark(#6a605b,#b0a49d);--line:light-dark(#e6dfdb,#352b27);--hot:#ff4a1c;--cold:light-dark(#857a74,#94877f);--mid:light-dark(#c9bfb9,#5a4d46)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 "Instrument Sans",system-ui,sans-serif;overflow-x:hidden}
+h1,h2,.big{font-family:"Sofia Sans Condensed","Arial Narrow",sans-serif;font-weight:800;line-height:1;margin:0;text-wrap:balance}
+header{background:var(--hot);color:#14100e;padding:clamp(40px,8vw,96px) max(20px,calc(50vw - 480px)) clamp(32px,5vw,64px)}
+h1{font-size:clamp(44px,9vw,104px);letter-spacing:-.02em}
+header p{max-width:60ch;margin:24px 0 0;font-size:19px}
+main{max-width:1000px;margin:auto;padding:0 20px 72px}
+section{padding-top:64px}
+h2{font-size:clamp(30px,5vw,46px)}
+section>p{max-width:66ch;color:var(--mute);margin:12px 0 24px}
+.key{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:15px;margin-bottom:14px}
+.key i{display:inline-block;width:12px;height:12px;margin-right:7px}
+.dot i{border-radius:50%}
+.row{display:grid;grid-template-columns:230px 1fr;gap:4px 16px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}
+.row b{font-weight:600}.row small{display:block;font-size:14px;color:var(--mute)}
+.plot{position:relative;height:42px}
+.plot .rule{position:absolute;top:27px;height:2px;background:var(--mid)}
+.plot .rule.open{background:linear-gradient(90deg,var(--mid) 80%,transparent)}
+.pt{position:absolute;top:28px;width:14px;height:14px;margin:-7px;border-radius:50%;box-shadow:0 0 0 2px var(--bg)}
+.lab{position:absolute;top:0;font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.axis{height:22px;color:var(--mute)}.axis .lab{transform:translateX(-50%)}
+.bar{display:flex;align-items:center;gap:8px;height:20px;margin:2px 0;font-size:14px;font-variant-numeric:tabular-nums}
+.bar i{display:block;height:14px;border-radius:0 4px 4px 0;flex:none}
+.bar .g{font-weight:600}
+[data-t]{cursor:default}
+#tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);font-size:14px;padding:6px 10px;max-width:280px;opacity:0;z-index:2}
+details{margin-top:20px}summary{cursor:pointer;font-weight:600}
+.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:15px;margin-top:10px;font-variant-numeric:tabular-nums;min-width:560px}
+td,th{text-align:right;padding:6px 14px 6px 0;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left}
+ul{padding-left:20px;max-width:68ch}li{margin:8px 0}
+@media(max-width:640px){.row{grid-template-columns:1fr}.plot{margin:0 6px}}
+</style></head><body>
+<header><h1>A billion cells wide, a million generations, 3.5 seconds</h1><p>Vie Éclair runs the Game of Life on the graphics card while everything is moving, then on the processor for the areas that are still active. The result is exact. Measured on 28 December 2026 on a Ryzen 7 5800XT and an RX 9060 XT.</p></header>
+<main>
+<section><h2>Against Golly: ahead in eleven cases out of twelve</h2>
+<p>Whole-program time, on the same PC, with the same final population whenever Golly finishes. Golly: the better of its two algorithms among those measured. Each tick is ten times the previous one.</p>
+<div class="key dot"><span><i style="background:var(--hot)"></i>Vie Éclair</span><span><i style="background:var(--cold)"></i>Golly 5.1</span></div>
+<div id="golly"></div>
+<details><summary>Table of measurements</summary><div class="scroll" id="tg"></div></details></section>
+<section><h2>The latest gain is 1.7 to 1.9, not quite 2</h2><p>One million generations on a randomly filled torus. First version: computation time only. The next two: whole program, run alternately, best of two.</p>
+<div class="key"><span><i style="background:var(--mid)"></i>First version</span><span><i style="background:var(--cold)"></i>After the first doubling</span><span><i style="background:var(--hot)"></i>Now</span></div>
+<div id="gain"></div>
+<details><summary>Table of measurements</summary><div class="scroll" id="tv"></div></details></section>
+<section><h2>What you should know</h2><ul><li>On the 1 billion × 32 grid, nearly half of the remaining time is the phase where the whole grid is moving. Only faster raw computation on the graphics card would shorten it.</li><li>Golly is level, or slightly ahead, on the Gosper gun: 16 ms against 18 ms.</li><li>The full torus is probably a bad case for Golly, built for the infinite plane first. Its runs marked “>” were stopped at 280 seconds.</li><li>The PC was running other work during the measurements: the times are orders of magnitude, and the ratios are more reliable than the seconds.</li><li>An all-time record is not established. In raw throughput, a result published in 2023 on an NVIDIA A40 reaches 11.7 trillion cells per second, against about 8.8 here.</li><li>A pattern that stays busy everywhere runs at raw throughput: these long-run gains assume that the grid settles down, which a random soup does.</li></ul></section>
+</main><div id="tip"></div>
+<script>
+const G=[["Torus 4096²", "1,000,000 generations", 0.71, 280, 1], ["Torus 1,000,000 × 16", "10,000 generations", 0.6, 280, 1], ["Soup 2000²", "1,000,000 generations", 0.267, 14.2, 0], ["Torus 4096²", "10,000 generations", 0.74, 22.1, 0], ["Torus 4096²", "960 generations", 0.6, 6.72, 0], ["Soup 2000²", "16,384 generations", 0.333, 1.001, 0], ["Ordovician radiation", "2¹⁷ generations", 0.087, 0.249, 0], ["Soup 2000²", "1,000 generations", 0.164, 0.453, 0], ["Slide-breeder", "2²⁰ generations", 0.094, 0.219, 0], ["Metapixel galaxy", "2²⁰ generations", 0.92, 2.055, 0], ["Acorn", "2²⁰ generations", 0.023, 0.051, 0], ["Gosper gun", "2⁶⁰ generations", 0.018, 0.016, 0]],V=[["1 billion × 32", "32 billion cells", [77.5, 17.97, 10.5]], ["1 billion × 16", "16 billion cells", [41.3, 6.66, 3.52]], ["65,536 × 65,536", "4.3 billion cells", [40.4, 10.27, 5.97]]];
+const f=s=>s<.1?Math.round(s*1000)+' ms':s.toLocaleString('en-US',{maximumSignificantDigits:s<10?2:3})+' s';
+const $=i=>document.getElementById(i),x=v=>(Math.log10(v)+2)/5*100;
+const ratio=(o,g)=>{const r=g/o;return (r<10?r.toFixed(1):Math.round(r).toString())};
+$('golly').innerHTML=G.map(([n,d,o,g,m])=>{const a=x(Math.min(o,g)),b=x(Math.max(o,g)),close=b-a<16;
+const lab=(v,t,left)=>`<span class="lab" style="${left?`right:${100-x(v)}%;transform:translateX(7px)`:`left:${x(v)}%;transform:translateX(-7px)`}">${t}</span>`;
+return `<div class="row" data-t="${n}, ${d}: Vie Éclair ${f(o)}, Golly ${m?'more than ':''}${f(g)}"><div><b>${n}</b><small>${d}</small></div><div class="plot"><span class="rule" style="left:${a}%;width:${b-a}%"></span><span class="pt" style="left:${x(g)}%;background:var(--cold)"></span><span class="pt" style="left:${x(o)}%;background:var(--hot)"></span>${close?`<span class="lab" style="left:${a}%;transform:translateX(-7px)">${f(o)} vs ${f(g)}</span>`:lab(o,f(o),false)+lab(g,(m?'> ':'')+f(g),x(g)>60)}</div></div>`}).join('')
++`<div class="row"><small>logarithmic scale</small><div class="plot axis">${[[.01,'10 ms'],[.1,'0.1 s'],[1,'1 s'],[10,'10 s'],[100,'100 s']].map(([v,t])=>`<span class="lab" style="left:${x(v)}%">${t}</span>`).join('')}</div></div>`;
+$('tg').innerHTML='<table><tr><th>Case</th><th>Vie Éclair</th><th>Golly</th><th>Ratio</th></tr>'+G.map(([n,d,o,g,m])=>`<tr><td>${n}, ${d}</td><td>${f(o)}</td><td>${m?'> ':''}${f(g)}</td><td>${m?'> ':''}× ${ratio(o,g)}</td></tr>`).join('')+'</table>';
+const M=Math.max(...V.flatMap(v=>v[2]));
+$('gain').innerHTML=V.map(([n,d,t])=>`<div class="row"><div><b>${n}</b><small>${d}</small></div><div>${t.map((v,i)=>`<div class="bar" data-t="${n}: ${['first version','after the first doubling','now'][i]}, ${f(v)}"><i style="width:${v/M*62}%;background:var(--${['mid','cold','hot'][i]})"></i><span class="${i==2?'g':''}">${f(v)}</span></div>`).join('')}</div></div>`).join('');
+$('tv').innerHTML='<table><tr><th>Grid</th><th>First</th><th>Previous</th><th>Now</th><th>Latest gain</th><th>Total gain</th></tr>'+V.map(([n,d,t])=>`<tr><td>${n}</td>${t.map(v=>`<td>${f(v)}</td>`).join('')}<td>× ${ratio(t[2],t[1])}</td><td>× ${ratio(t[2],t[0])}</td></tr>`).join('')+'</table>';
+const tip=$('tip');addEventListener('pointermove',e=>{const t=e.target.closest?.('[data-t]');tip.style.opacity=t?1:0;if(t){tip.textContent=t.dataset.t;tip.style.left=Math.max(8,Math.min(e.clientX+12,innerWidth-tip.offsetWidth-8))+'px';tip.style.top=(e.clientY+16+tip.offsetHeight>innerHeight?e.clientY-12-tip.offsetHeight:e.clientY+16)+'px'}});
+</script></body></html>

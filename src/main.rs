@@ -2,7 +2,7 @@ mod dense;
 mod gpu;
 mod hashlife;
 mod simd;
-mod verif;
+mod verify;
 
 use dense::Grid;
 use hashlife::{Tiles, Universe};
@@ -19,11 +19,11 @@ impl Rng {
 }
 
 pub fn die(m: &str) -> ! {
-    eprintln!("erreur : {m}");
+    eprintln!("error: {m}");
     std::process::exit(1)
 }
 
-/// Cellules vivantes d'un fichier RLE, coin supérieur gauche en (0,0).
+/// Live cells of an RLE file, top left corner at (0,0).
 pub fn parse_rle(s: &str) -> Result<Vec<(i64, i64)>, String> {
     let (mut out, mut x, mut y, mut n) = (vec![], 0i64, 0i64, 0i64);
     for line in s.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
@@ -31,7 +31,7 @@ pub fn parse_rle(s: &str) -> Result<Vec<(i64, i64)>, String> {
             if let Some(r) = line.split("rule").nth(1) {
                 let r = r.trim_start_matches([' ', '=']).split([',', ':']).next().unwrap().trim().to_uppercase();
                 if !["B3/S23", "23/3", "LIFE"].contains(&r.as_str()) {
-                    return Err(format!("règle {r} non prise en charge (B3/S23 seulement)"));
+                    return Err(format!("unsupported rule {r} (B3/S23 only)"));
                 }
             }
             continue;
@@ -54,7 +54,7 @@ pub fn parse_rle(s: &str) -> Result<Vec<(i64, i64)>, String> {
                 }
                 '!' => return Ok(out),
                 c if c.is_whitespace() => continue,
-                c => return Err(format!("caractère RLE inattendu : {c}")),
+                c => return Err(format!("unexpected RLE character: {c}")),
             }
             n = 0;
         }
@@ -75,7 +75,7 @@ fn write_rle(path: &str, mut rows: Vec<(i128, i128)>) {
     let x0 = rows.iter().map(|c| c.0).min().unwrap_or(0);
     let x1 = rows.iter().map(|c| c.0).max().unwrap_or(0);
     let (y0, y1) = (rows.first().map_or(0, |c| c.1), rows.last().map_or(0, |c| c.1));
-    let mut s = format!("#C coin : {x0} {y0}\nx = {}, y = {}, rule = B3/S23\n", x1 - x0 + 1, y1 - y0 + 1);
+    let mut s = format!("#C corner: {x0} {y0}\nx = {}, y = {}, rule = B3/S23\n", x1 - x0 + 1, y1 - y0 + 1);
     let mut line = 0;
     let mut put = |n: i128, c: char| {
         if n > 0 {
@@ -107,10 +107,10 @@ fn write_rle(path: &str, mut rows: Vec<(i128, i128)>) {
     }
     put(1, '!');
     s.push('\n');
-    std::fs::write(path, s).unwrap_or_else(|e| die(&format!("{path} : {e}")));
+    std::fs::write(path, s).unwrap_or_else(|e| die(&format!("{path}: {}", e.kind())));
 }
 
-/// Nombre avec suffixes : 1e9, 2^40, 10_000.
+/// Number with suffixes: 1e9, 2^40, 10_000.
 fn num(s: &str) -> u128 {
     let s = s.replace('_', "");
     let r = if let Some((a, b)) = s.split_once('^') {
@@ -120,25 +120,25 @@ fn num(s: &str) -> u128 {
     } else {
         s.parse().ok()
     };
-    r.unwrap_or_else(|| die(&format!("nombre invalide : {s}")))
+    r.unwrap_or_else(|| die(&format!("invalid number: {s}")))
 }
 
-const HELP: &str = "vie-eclair : jeu de la vie (B3/S23)
+const HELP: &str = "vie-eclair: Game of Life (B3/S23)
 
-  vie-eclair run MOTIF.rle [--gens N] [--mem GIO] [--out F.rle] [--view X,Y]
-      plan infini, HashLife parallèle ; N accepte 1000, 1e9, 2^40
-  vie-eclair dense --width L --height H --gens N [--engine auto|cpu|gpu] [--in MOTIF.rle] [--seed S] [--out F.rle]
-      auto (défaut) : GPU pendant la phase agitée puis CPU, le plus rapide sur de longues durées
-      tore L x H (L multiple de 64, jusqu'à la mémoire disponible) ; aléatoire sans --in
+  vie-eclair run PATTERN.rle [--gens N] [--mem GIB] [--out F.rle] [--view X,Y]
+      infinite plane, parallel HashLife; N accepts 1000, 1e9, 2^40
+  vie-eclair dense --width W --height H --gens N [--engine auto|cpu|gpu] [--in PATTERN.rle] [--seed S] [--out F.rle]
+      auto (default): GPU during the busy phase, then CPU; the fastest on long runs
+      W x H torus (W multiple of 64, up to the available memory); random without --in
   vie-eclair test [--gpu]
-      vérification contre une version naïve
-Options : --threads N, --low (priorité basse)";
+      checks every engine against a naive version
+Options: --threads N, --low (low priority)";
 
 struct Args(Vec<String>);
 impl Args {
     fn get(&self, k: &str) -> Option<&str> {
         let i = self.0.iter().position(|a| a == k)?;
-        Some(self.0.get(i + 1).unwrap_or_else(|| die(&format!("valeur manquante après {k}"))))
+        Some(self.0.get(i + 1).unwrap_or_else(|| die(&format!("missing value after {k}"))))
     }
     fn num(&self, k: &str, d: u128) -> u128 {
         self.get(k).map_or(d, num)
@@ -149,7 +149,7 @@ impl Args {
 }
 
 fn load(path: &str) -> Vec<(i64, i64)> {
-    let s = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{path} : {e}")));
+    let s = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{path}: {}", e.kind())));
     parse_rle(&s).unwrap_or_else(|e| die(&e))
 }
 
@@ -167,7 +167,7 @@ pub fn cycles() -> u64 {
 
 fn main() {
     if !is_x86_feature_detected!("avx2") {
-        die("processeur sans AVX2");
+        die("this processor has no AVX2");
     }
     let a = Args(std::env::args().skip(1).collect());
     if a.has("--low") {
@@ -177,31 +177,31 @@ fn main() {
     match a.0.first().map(String::as_str) {
         Some("run") => run(&a, threads),
         Some("dense") => dense_cmd(&a, threads),
-        Some("test") => verif::all(threads, a.has("--gpu")),
+        Some("test") => verify::all(threads, a.has("--gpu")),
         _ => println!("{HELP}"),
     }
 }
 
 fn run(a: &Args, threads: usize) {
-    let cells = load(a.0.get(1).unwrap_or_else(|| die("motif manquant")));
-    let mem = a.get("--mem").map_or(2.0, |m| m.parse().unwrap_or_else(|_| die("--mem invalide")));
+    let cells = load(a.0.get(1).unwrap_or_else(|| die("missing pattern")));
+    let mem = a.get("--mem").map_or(2.0, |m| m.parse().unwrap_or_else(|_| die("invalid --mem")));
     let gens = a.num("--gens", 1000);
     if gens >> 100 != 0 {
-        die("--gens : 2^100 au plus");
+        die("--gens: 2^100 at most");
     }
     let mut u = Universe::new(&to_tiles(&cells), mem, threads);
     let (t, c) = (Instant::now(), cycles());
     u.step(gens);
     let (d, c) = (t.elapsed(), cycles() - c);
-    println!("génération   {}", u.generation);
+    println!("generation   {}", u.generation);
     println!("population   {}", u.population());
     match u.bounds() {
-        Some(b) => println!("étendue      {} x {}, coin ({}, {})", b[2] - b[0], b[3] - b[1], b[0], b[1]),
-        None => println!("étendue      vide"),
+        Some(b) => println!("extent       {} x {}, corner ({}, {})", b[2] - b[0], b[3] - b[1], b[0], b[1]),
+        None => println!("extent       empty"),
     }
-    println!("temps        {:.6} s  ({:.3e} générations/s)", d.as_secs_f64(), gens as f64 / d.as_secs_f64());
-    println!("cycles CPU   {:.3e}", c as f64);
-    println!("mémoire      {}", u.stats());
+    println!("time         {:.6} s  ({:.3e} generations/s)", d.as_secs_f64(), gens as f64 / d.as_secs_f64());
+    println!("CPU cycles   {:.3e}", c as f64);
+    println!("memory       {}", u.stats());
     if let Some(v) = a.get("--view") {
         let p: Vec<i128> = v.split(',').map(|v| v.parse().unwrap_or_else(|_| die("--view X,Y"))).collect();
         let [x, y] = p[..] else { die("--view X,Y") };
@@ -220,7 +220,7 @@ fn run(a: &Args, threads: usize) {
     }
     if let Some(o) = a.get("--out") {
         if u.population() > 100_000_000 {
-            die("--out : plus de 100 millions de cellules vivantes");
+            die("--out: more than 100 million live cells");
         }
         let mut v = vec![];
         u.visit([i128::MIN, i128::MIN, i128::MAX, i128::MAX], &mut |x, y, l| {
@@ -234,12 +234,12 @@ fn dense_cmd(a: &Args, threads: usize) {
     let (w, h) = (a.num("--width", 1_000_000_000), a.num("--height", 16));
     let gens = a.num("--gens", 32) as u64;
     if w == 0 || h == 0 || w % 64 != 0 {
-        die("--width : multiple de 64 non nul ; --height : non nul");
+        die("--width: nonzero multiple of 64; --height: nonzero");
     }
     if w / 64 * h > 1 << 34 {
-        die("grille trop grande pour le moteur dense (HashLife : commande run)");
+        die("grid too large for the dense engine (HashLife: run command)");
     }
-    // Le pilote GPU met plus d'une demi-seconde à s'ouvrir : le faire pendant la création de la grille.
+    // The GPU driver takes over half a second to open: do it while the grid is being created.
     let auto = a.get("--engine").unwrap_or("auto") == "auto";
     let gpu = auto.then(|| std::thread::spawn(move || gpu::Gpu::open(w as usize, h as usize)));
     let mut g = Grid::new(w as usize, h as usize);
@@ -247,7 +247,7 @@ fn dense_cmd(a: &Args, threads: usize) {
         Some(p) => load(p).into_iter().for_each(|(x, y)| g.set(x, y)),
         None => g.randomize(a.num("--seed", 1) as u64, threads),
     }
-    println!("grille       {w} x {h} (tore), population {}", g.population());
+    println!("grid         {w} x {h} (torus), population {}", g.population());
     let (d, c);
     match a.get("--engine").unwrap_or("auto") {
         "cpu" => {
@@ -259,10 +259,10 @@ fn dense_cmd(a: &Args, threads: usize) {
         "auto" => {
             let t = Instant::now();
             match gpu.unwrap().join().unwrap().and_then(|e| g.step_auto(gens, threads, e)) {
-                Ok(s) => println!("répartition  {s}"),
+                Ok(s) => println!("split        {s}"),
                 Err(e) => {
-                    // step_auto n'a pas modifié la grille si le GPU est absent ou trop petit.
-                    println!("GPU          indisponible ({e}), CPU seul");
+                    // step_auto has not modified the grid if the GPU is missing or too small.
+                    println!("GPU          unavailable ({e}), CPU only");
                     g.step(gens, threads);
                 }
             }
@@ -272,26 +272,26 @@ fn dense_cmd(a: &Args, threads: usize) {
         "gpu" => {
             let mut e = gpu::Gpu::new(&g).unwrap_or_else(|e| die(&e));
             println!("GPU          {}", e.name);
-            e.step(1).unwrap_or_else(|e| die(&e)); // chauffe comprise dans le total de générations
+            e.step(1).unwrap_or_else(|e| die(&e)); // warm-up, counted in the total number of generations
             let t = Instant::now();
             e.step(gens.max(1) - 1).unwrap_or_else(|e| die(&e));
             d = t.elapsed();
             c = None;
             e.read(&mut g).unwrap_or_else(|e| die(&e));
         }
-        e => die(&format!("moteur inconnu : {e}")),
+        e => die(&format!("unknown engine: {e}")),
     }
     let timed = if a.get("--engine") != Some("gpu") { gens } else { gens.max(1) - 1 };
     let work = (w * h) as f64 * timed as f64;
-    println!("population   {} après {gens} générations", g.population());
-    println!("temps        {:.4} s", d.as_secs_f64());
-    println!("débit        {:.3e} cellules/s", work / d.as_secs_f64());
+    println!("population   {} after {gens} generations", g.population());
+    println!("time         {:.4} s", d.as_secs_f64());
+    println!("throughput   {:.3e} cells/s", work / d.as_secs_f64());
     if let Some(c) = c {
-        println!("par cycle    {:.1} cellules/cycle/thread (temps CPU réellement obtenu)", work / c as f64);
+        println!("per cycle    {:.1} cells/cycle/thread (CPU time actually received)", work / c as f64);
     }
     if let Some(o) = a.get("--out") {
         if g.population() > 100_000_000 {
-            die("--out : plus de 100 millions de cellules vivantes");
+            die("--out: more than 100 million live cells");
         }
         let mut v = vec![];
         for (i, &c) in g.cells.iter().enumerate().filter(|c| *c.1 != 0) {

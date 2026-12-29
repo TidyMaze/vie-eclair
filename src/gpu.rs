@@ -1,4 +1,4 @@
-//! Moteur dense GPU, OpenCL chargé dynamiquement (aucune dépendance).
+//! Dense GPU engine, OpenCL loaded dynamically (no dependency).
 use crate::dense::Grid;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -20,10 +20,10 @@ macro_rules! cl_api {
             fn load() -> Result<Api, String> {
                 unsafe {
                     let m = LoadLibraryA(c"OpenCL.dll".as_ptr());
-                    if m.is_null() { return Err("OpenCL.dll introuvable".into()); }
+                    if m.is_null() { return Err("OpenCL.dll not found".into()); }
                     Ok(Api { $($name: {
                         let p = GetProcAddress(m, concat!(stringify!($name), "\0").as_ptr() as *const c_char);
-                        if p.is_null() { return Err(concat!(stringify!($name), " absent").into()); }
+                        if p.is_null() { return Err(concat!(stringify!($name), " missing").into()); }
                         std::mem::transmute::<P, unsafe extern "system" fn($($t),*) -> $r>(p)
                     },)* })
                 }
@@ -60,21 +60,21 @@ cl_api! {
     clReleaseContext: fn(P) -> i32;
 }
 
-/// Un pavage de la grille et le noyau compilé pour lui.
+/// A tiling of the grid and the kernel compiled for it.
 struct Tiling {
     prog: P,
     ker: P,
     pick: P,
     list: P,
     changed: [P; 2],
-    tw: usize,   // mots de 32 bits par tuile, halo compris
-    rows: usize, // lignes utiles
+    tw: usize,   // 32-bit words per tile, halo included
+    rows: usize, // useful rows
     tiles_x: usize,
     tiles: usize,
     group: usize,
 }
 
-// SAFETY: les objets OpenCL peuvent changer de thread ; un seul les utilise à la fois.
+// SAFETY: OpenCL objects can move between threads; only one uses them at a time.
 unsafe impl Send for Gpu {}
 
 pub struct Gpu {
@@ -85,14 +85,14 @@ pub struct Gpu {
     w: usize,
     h: usize,
     t: u64,
-    /// Du plus large (rendement maximal) au plus fin (moins de travail quand l'activité est éparse).
+    /// From the widest (best throughput) to the finest (less work when activity is sparse).
     tilings: Vec<Tiling>,
     cur: usize,
     pub name: String,
 }
 
 fn ok(e: i32, what: &str) -> Result<(), String> {
-    if e == 0 { Ok(()) } else { Err(format!("OpenCL {what} : erreur {e}")) }
+    if e == 0 { Ok(()) } else { Err(format!("OpenCL {what}: error {e}")) }
 }
 
 impl Gpu {
@@ -102,18 +102,18 @@ impl Gpu {
         Ok(gpu)
     }
 
-    /// Ouvre la carte et prépare les noyaux pour un tore w x h.
+    /// Opens the device and prepares the kernels for a w x h torus.
     pub fn open(w: usize, h: usize) -> Result<Gpu, String> {
         let cl = Api::load()?;
-        // Le tore entier tient dans une tuile si sa hauteur est une puissance de 2 entre 16 et 128.
+        // The whole torus fits in one tile if its height is a power of 2 between 16 and 128.
         let cyclic = h.is_power_of_two() && (16..=128).contains(&h);
         let halo = if cyclic { 0 } else { 12 };
-        // Les périodes divisant 60 (ou 24 avec halo) sont sautées, voir dense.rs.
+        // Periods dividing 60 (or 24 with a halo) are skipped, see dense.rs.
         let t = if cyclic { 30 } else { halo as u64 };
         let w = w / 32;
         unsafe {
             let (mut plats, mut n) = ([null_mut(); 8], 0);
-            ok((cl.clGetPlatformIDs)(8, plats.as_mut_ptr(), &mut n), "plateformes")?;
+            ok((cl.clGetPlatformIDs)(8, plats.as_mut_ptr(), &mut n), "platforms")?;
             let mut dev = null_mut();
             for p in &plats[..n.min(8) as usize] {
                 if (cl.clGetDeviceIDs)(*p, 4, 1, &mut dev, null_mut()) == 0 {
@@ -121,21 +121,21 @@ impl Gpu {
                 }
             }
             if dev.is_null() {
-                return Err("aucun GPU OpenCL".into());
+                return Err("no OpenCL GPU".into());
             }
             let mut name = [0u8; 256];
             (cl.clGetDeviceInfo)(dev, 0x102B, 255, name.as_mut_ptr() as P, null_mut());
             let name = CStr::from_ptr(name.as_ptr() as _).to_string_lossy().into_owned();
             let mut e = 0;
             let ctx = (cl.clCreateContext)(null(), 1, &dev, null_mut(), null_mut(), &mut e);
-            ok(e, "contexte")?;
+            ok(e, "context")?;
             let q = (cl.clCreateCommandQueue)(ctx, dev, 0, &mut e);
-            ok(e, "file")?;
+            ok(e, "queue")?;
             let bytes = w * h * 4;
             let mut buf = [null_mut(); 2];
             for b in &mut buf {
                 *b = (cl.clCreateBuffer)(ctx, 1, bytes, null_mut(), &mut e);
-                ok(e, "mémoire vidéo")?;
+                ok(e, "video memory")?;
             }
             let mut gpu = Gpu { cl, ctx, q, buf, w, h, t, tilings: Vec::new(), cur: 0, name };
             for (tw, r) in if cyclic { [(32, h), (16, h), (8, h)] } else { [(32, 128), (16, 64), (8, 64)] } {
@@ -148,9 +148,9 @@ impl Gpu {
 
     pub fn write(&self, g: &Grid) -> Result<(), String> {
         unsafe {
-            // Envoi par morceaux : une seule écriture de plusieurs Gio est refusée par certains pilotes.
+            // Upload in chunks: some drivers refuse a single write of several GiB.
             for (i, c) in g.cells.chunks(1 << 25).enumerate() {
-                ok((self.cl.clEnqueueWriteBuffer)(self.q, self.buf[0], 1, i << 28, c.len() * 8, c.as_ptr() as _, 0, null(), null_mut()), "envoi")?;
+                ok((self.cl.clEnqueueWriteBuffer)(self.q, self.buf[0], 1, i << 28, c.len() * 8, c.as_ptr() as _, 0, null(), null_mut()), "upload")?;
             }
         }
         Ok(())
@@ -159,10 +159,10 @@ impl Gpu {
     unsafe fn tiling(&self, dev: P, tw: usize, r: usize, halo: usize) -> Result<Tiling, String> {
         let cl = &self.cl;
         let nb = r / 16;
-        let k = (32 / (tw * nb)).max(1); // au moins 32 éléments : une vague entière du GPU
+        let k = (32 / (tw * nb)).max(1); // at least 32 work-items: a full GPU wave
         let opts = format!("-cl-std=CL2.0 -DTW={tw} -DR={r} -DNB={nb} -DK={k} -DHALO={halo}");
         let text = include_str!("kernel.cl");
-        // Noyau compilé gardé en cache, propre à la source, aux options et au pilote.
+        // Compiled kernel kept in a cache, specific to the source, the options and the driver.
         let mut ver = [0u8; 128];
         (cl.clGetDeviceInfo)(dev, 0x102D, 127, ver.as_mut_ptr() as P, null_mut());
         let mut key = DefaultHasher::new();
@@ -174,13 +174,13 @@ impl Gpu {
         if let Ok(bin) = std::fs::read(&path) {
             prog = (cl.clCreateProgramWithBinary)(self.ctx, 1, &dev, &bin.len(), &bin.as_ptr(), null_mut(), &mut e);
             if e != 0 || (cl.clBuildProgram)(prog, 1, &dev, copts.as_ptr(), null_mut(), null_mut()) != 0 {
-                prog = null_mut(); // cache illisible : recompiler
+                prog = null_mut(); // unreadable cache: recompile
             }
         }
         if prog.is_null() {
             let src = CString::new(text).unwrap();
             prog = (cl.clCreateProgramWithSource)(self.ctx, 1, &src.as_ptr(), null(), &mut e);
-            ok(e, "programme")?;
+            ok(e, "program")?;
             if (cl.clBuildProgram)(prog, 1, &dev, copts.as_ptr(), null_mut(), null_mut()) != 0 {
                 let mut log = vec![0u8; 16384];
                 (cl.clGetProgramBuildInfo)(prog, dev, 0x1183, log.len() - 1, log.as_mut_ptr() as P, null_mut());
@@ -191,25 +191,25 @@ impl Gpu {
             let mut bin = vec![0u8; n];
             let mut ptr = bin.as_mut_ptr();
             if n > 0 && (cl.clGetProgramInfo)(prog, 0x1166, 8, &mut ptr as *mut *mut u8 as P, null_mut()) == 0 {
-                // Écriture puis renommage : un autre lancement ne lit jamais un fichier partiel.
+                // Write then rename: another run never reads a partial file.
                 let tmp = path.with_extension(format!("{}", std::process::id()));
                 let _ = std::fs::write(&tmp, &bin).and_then(|_| std::fs::rename(&tmp, &path));
             }
         }
         let ker = (cl.clCreateKernel)(prog, c"life".as_ptr(), &mut e);
-        ok(e, "noyau")?;
+        ok(e, "kernel")?;
         let pick = (cl.clCreateKernel)(prog, c"pick".as_ptr(), &mut e);
-        ok(e, "noyau")?;
+        ok(e, "kernel")?;
         let rows = r - 2 * halo;
         let tiles_x = self.w.div_ceil(tw - 2);
         let tiles = tiles_x * self.h.div_ceil(rows);
         let mut changed = [null_mut(); 2];
         for b in &mut changed {
             *b = (cl.clCreateBuffer)(self.ctx, 1, tiles * 4, null_mut(), &mut e);
-            ok(e, "mémoire vidéo")?;
+            ok(e, "video memory")?;
         }
         let list = (cl.clCreateBuffer)(self.ctx, 1, (tiles + 2) * 4, null_mut(), &mut e);
-        ok(e, "mémoire vidéo")?;
+        ok(e, "video memory")?;
         Ok(Tiling { prog, ker, pick, list, changed, tw, rows, tiles_x, tiles, group: tw * nb * k })
     }
 
@@ -217,7 +217,7 @@ impl Gpu {
         let k = &self.tilings[self.cur];
         let mut f = vec![0u32; k.tiles];
         unsafe {
-            ok((self.cl.clEnqueueReadBuffer)(self.q, k.changed[0], 1, 0, k.tiles * 4, f.as_mut_ptr() as _, 0, null(), null_mut()), "lecture")?;
+            ok((self.cl.clEnqueueReadBuffer)(self.q, k.changed[0], 1, 0, k.tiles * 4, f.as_mut_ptr() as _, 0, null(), null_mut()), "read")?;
         }
         Ok(f)
     }
@@ -227,13 +227,13 @@ impl Gpu {
         let mut data = vec![0u32; k.tiles];
         let mut event = null_mut();
         unsafe {
-            ok((self.cl.clEnqueueReadBuffer)(self.q, k.changed[0], 0, 0, k.tiles * 4, data.as_mut_ptr() as _, 0, null(), &mut event), "lecture")?;
+            ok((self.cl.clEnqueueReadBuffer)(self.q, k.changed[0], 0, 0, k.tiles * 4, data.as_mut_ptr() as _, 0, null(), &mut event), "read")?;
             (self.cl.clFlush)(self.q);
             Ok(Pending { data, event, wait: self.cl.clWaitForEvents, release: self.cl.clReleaseEvent })
         }
     }
 
-    /// Passe au pavage suivant, plus fin, en y reportant les tuiles actives.
+    /// Moves to the next, finer tiling, carrying the active tiles over.
     fn refine(&mut self, flags: &[u32]) -> Result<(), String> {
         let (a, b) = (&self.tilings[self.cur], &self.tilings[self.cur + 1]);
         let (aw, bw) = (a.tw - 2, b.tw - 2);
@@ -249,7 +249,7 @@ impl Gpu {
             }
         }
         unsafe {
-            ok((self.cl.clEnqueueWriteBuffer)(self.q, b.changed[0], 1, 0, b.tiles * 4, fine.as_ptr() as _, 0, null(), null_mut()), "envoi")?;
+            ok((self.cl.clEnqueueWriteBuffer)(self.q, b.changed[0], 1, 0, b.tiles * 4, fine.as_ptr() as _, 0, null(), null_mut()), "upload")?;
         }
         self.cur += 1;
         Ok(())
@@ -257,12 +257,12 @@ impl Gpu {
 
     pub fn step(&mut self, gens: u64) -> Result<(), String> {
         self.passes(gens, false, false)?;
-        unsafe { ok((self.cl.clFinish)(self.q), "attente") }
+        unsafe { ok((self.cl.clFinish)(self.q), "wait") }
     }
 
-    /// Met les passes en file sans attendre.
-    /// `busy` : tout est actif, inutile de comparer avant la dernière passe.
-    /// `warm` : la passe précédente était complète, ses indicateurs de changement sont valables.
+    /// Queues the passes without waiting.
+    /// `busy`: everything is active, no point in comparing before the last pass.
+    /// `warm`: the previous pass was complete, its change flags are valid.
     fn passes(&mut self, mut gens: u64, warm: bool, busy: bool) -> Result<(), String> {
         unsafe {
             let mut pass = 0u64;
@@ -279,15 +279,15 @@ impl Gpu {
                     (k.pick, 3, self.h as u32), (k.pick, 4, k.tiles_x as u32), (k.pick, 5, force)] {
                     ok((self.cl.clSetKernelArg)(n, i, 4, &v as *const u32 as _), "argument")?;
                 }
-                ok((self.cl.clEnqueueFillBuffer)(self.q, k.list, &0u32 as *const u32 as _, 4, 0, 8, 0, null(), null_mut()), "liste")?;
-                ok((self.cl.clEnqueueNDRangeKernel)(self.q, k.pick, 1, null(), &k.tiles, null(), 0, null(), null_mut()), "liste")?;
-                // Assez de groupes pour remplir n'importe quelle carte ; chacun traite plusieurs tuiles.
-                ok((self.cl.clEnqueueNDRangeKernel)(self.q, k.ker, 1, null(), &(k.tiles.min(4096) * k.group), &k.group, 0, null(), null_mut()), "calcul")?;
+                ok((self.cl.clEnqueueFillBuffer)(self.q, k.list, &0u32 as *const u32 as _, 4, 0, 8, 0, null(), null_mut()), "list")?;
+                ok((self.cl.clEnqueueNDRangeKernel)(self.q, k.pick, 1, null(), &k.tiles, null(), 0, null(), null_mut()), "list")?;
+                // Enough groups to fill any device; each one processes several tiles.
+                ok((self.cl.clEnqueueNDRangeKernel)(self.q, k.ker, 1, null(), &(k.tiles.min(4096) * k.group), &k.group, 0, null(), null_mut()), "compute")?;
                 (self.cl.clFlush)(self.q);
                 self.buf.swap(0, 1);
                 self.tilings[self.cur].changed.swap(0, 1);
                 pass += 1;
-                // Aucun écart sur deux passes : saut d'un nombre pair de passes complètes.
+                // No difference over two passes: skip an even number of full passes.
                 if pass % 256 == 0 && gens > 2 * self.t {
                     if self.flags()?.iter().all(|&f| f == 0) {
                         gens %= 2 * self.t;
@@ -298,29 +298,29 @@ impl Gpu {
         }
     }
 
-    /// Générations par passe complète.
+    /// Generations per full pass.
     pub fn pass(&self) -> u64 {
         self.t
     }
-    /// Taille utile d'une tuile : (mots de 64 bits, lignes).
+    /// Useful size of a tile: (64-bit words, rows).
     pub fn tile_size(&self) -> (usize, usize) {
         let k = &self.tilings[self.cur];
         (k.tw / 2 - 1, k.rows)
     }
 
-    /// Avance jusqu'à ce que peu de tuiles restent actives, ou jusqu'au bout.
-    /// Rend les générations faites et, s'il en reste (multiple de `unit`), les tuiles ayant changé
-    /// sur les deux dernières passes.
+    /// Advances until few tiles remain active, or to the end.
+    /// Returns the generations done and, if some remain (multiple of `unit`), the tiles that changed
+    /// over the last two passes.
     pub fn settle(&mut self, gens: u64, unit: u64) -> Result<(u64, Option<Vec<u32>>), String> {
-        // Nombre pair de passes CPU restantes : le résultat finit dans la grille principale.
+        // Even number of CPU passes left: the result ends up in the main grid.
         let mut done = gens % (2 * unit);
         self.step(done)?;
         let block = 2 * unit * if self.t == 30 { 1 } else { 2 };
         let mut before = f64::MAX;
         let mut round = 0;
         let mut busy = true;
-        // Lecture en cours, en retard d'un bloc : la file du GPU ne se vide jamais, sinon un autre
-        // programme prend la main à chaque contrôle.
+        // Read in progress, one batch late: the GPU queue never drains, otherwise another
+        // program takes over at each check.
         let mut late: Option<Pending> = None;
         while done < gens {
             let n = block.min(gens - done);
@@ -338,7 +338,7 @@ impl Gpu {
                     self.refine(&flags)?;
                     continue;
                 }
-                // Peu d'activité, ou activité faible qui ne baisse plus. Seuils mesurés.
+                // Little activity, or low activity that no longer drops. Measured thresholds.
                 let few = if self.t == 30 { 1.0 / 256.0 } else { 1.0 / 4096.0 };
                 busy = self.cur == 0 && active > 0.9999;
                 let check = round % 16 == 0;
@@ -357,14 +357,14 @@ impl Gpu {
     pub fn read(&self, g: &mut Grid) -> Result<(), String> {
         for (i, c) in g.cells.chunks_mut(1 << 25).enumerate() {
             unsafe {
-                ok((self.cl.clEnqueueReadBuffer)(self.q, self.buf[0], 1, i << 28, c.len() * 8, c.as_mut_ptr() as _, 0, null(), null_mut()), "lecture")?;
+                ok((self.cl.clEnqueueReadBuffer)(self.q, self.buf[0], 1, i << 28, c.len() * 8, c.as_mut_ptr() as _, 0, null(), null_mut()), "read")?;
             }
         }
         Ok(())
     }
 }
 
-/// Lecture asynchrone ; le tampon ne peut être ni lu ni libéré avant la fin du transfert.
+/// Asynchronous read; the buffer can be neither read nor freed before the transfer ends.
 struct Pending {
     data: Vec<u32>,
     event: P,
@@ -373,7 +373,7 @@ struct Pending {
 }
 impl Pending {
     fn wait(mut self) -> Result<Vec<u32>, String> {
-        ok(unsafe { (self.wait)(1, &self.event) }, "attente")?;
+        ok(unsafe { (self.wait)(1, &self.event) }, "wait")?;
         Ok(std::mem::take(&mut self.data))
     }
 }
